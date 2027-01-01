@@ -115,7 +115,7 @@ agent.set_inference_params(InferenceParams { temperature: 1.2, ..Default::defaul
 agent.clear();                              // Reset conversation
 agent.replace_messages(saved_messages);     // Restore a saved conversation
 
-// Stop a run: the generation, tools watching ctx.is_aborted(), and child agents
+// Stop a run: generation, remaining tool calls, and tools/children watching the abort flag
 agent.abort();
 
 // Reach the agent mid-run, and carry on without new user text

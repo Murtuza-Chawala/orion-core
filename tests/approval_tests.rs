@@ -317,3 +317,159 @@ async fn async_hook_that_awaits_is_driven_to_completion() {
         "approved tool ran after awaiting"
     );
 }
+
+/// Records whether the first call ran and requests cancellation from inside it.
+struct AbortingTool {
+    runs: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Tool for AbortingTool {
+    fn name(&self) -> &str {
+        "stop"
+    }
+    fn label(&self) -> &str {
+        "Stop"
+    }
+    fn description(&self) -> &str {
+        "Request cancellation"
+    }
+    fn parameters_schema(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object", "properties": {} })
+    }
+    async fn execute(&self, _args: serde_json::Value, ctx: &ToolContext) -> CoreResult<ToolOutput> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        ctx.abort_flag().store(true, Ordering::SeqCst);
+        Ok(ToolOutput::new("first call finished"))
+    }
+}
+
+/// Counts approvals, optionally requesting cancellation while awaiting a decision.
+struct RecordingApproval {
+    reviews: Arc<AtomicUsize>,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+#[async_trait]
+impl ApprovalHook for RecordingApproval {
+    async fn review(&self, _call: &ToolCall) -> ApprovalDecision {
+        self.reviews.fetch_add(1, Ordering::SeqCst);
+        tokio::task::yield_now().await;
+        if let Some(abort) = &self.cancel {
+            abort.store(true, Ordering::SeqCst);
+        }
+        ApprovalDecision::Approve
+    }
+}
+
+async fn assert_cancelled_round(cancel_in_approval: bool) {
+    let first_runs = Arc::new(AtomicUsize::new(0));
+    let later_runs = Arc::new(AtomicUsize::new(0));
+    let reviews = Arc::new(AtomicUsize::new(0));
+    let mut agent = Agent::new(AgentConfig::default());
+    agent.set_tools(vec![
+        Box::new(AbortingTool {
+            runs: first_runs.clone(),
+        }),
+        Box::new(CountingTool {
+            name: "later".into(),
+            runs: later_runs.clone(),
+        }),
+    ]);
+    agent.set_approval_hook(Arc::new(RecordingApproval {
+        reviews: reviews.clone(),
+        cancel: cancel_in_approval.then(|| agent.abort_flag()),
+    }));
+
+    let batch = [call_block("stop"), call_block("later"), call_block("later")].join("\n");
+    let backend: Arc<dyn LlmBackend> = Arc::new(ScriptedBackend::new(vec![&batch, "resumed"]));
+    let events = run(&mut agent, backend.clone(), "do all three").await;
+
+    let executed = usize::from(!cancel_in_approval);
+    assert_eq!(first_runs.load(Ordering::SeqCst), executed);
+    assert_eq!(
+        later_runs.load(Ordering::SeqCst),
+        0,
+        "later calls never ran"
+    );
+    assert_eq!(
+        reviews.load(Ordering::SeqCst),
+        1,
+        "no later approval requests"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::ToolExecStart { .. }))
+            .count(),
+        executed
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::ToolExecEnd { .. }))
+            .count(),
+        executed
+    );
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, AgentEvent::ToolDenied { .. })));
+
+    let assistant = agent
+        .messages()
+        .iter()
+        .find(|m| !m.tool_calls.is_empty())
+        .unwrap();
+    let results: Vec<_> = agent
+        .messages()
+        .iter()
+        .filter_map(|m| m.tool_result.as_ref())
+        .collect();
+    assert_eq!(assistant.tool_calls.len(), 3);
+    assert_eq!(results.len(), 3, "one result per requested call");
+    for (i, (call, result)) in assistant.tool_calls.iter().zip(&results).enumerate() {
+        assert_eq!(result.tool_call_id, call.id);
+        assert_eq!(result.tool_name, call.name);
+        assert!(!result.pending);
+        if i < executed {
+            assert!(!result.is_error);
+            assert_eq!(result.content, "first call finished");
+        } else {
+            assert!(result.is_error);
+            assert!(result.content.contains("not run"));
+            assert!(result.content.contains("aborted"));
+        }
+    }
+    let Some(AgentEvent::TurnEnd { tool_results, .. }) = events
+        .iter()
+        .find(|e| matches!(e, AgentEvent::TurnEnd { .. }))
+    else {
+        panic!("missing TurnEnd");
+    };
+    assert_eq!(tool_results.iter().collect::<Vec<_>>(), results);
+    assert!(matches!(events.last(), Some(AgentEvent::AgentEnd { .. })));
+    assert!(agent.pending_calls().is_empty());
+    assert!(agent.needs_reply());
+
+    // Resuming must answer the recorded results, not retry the stopped calls.
+    let before = agent.messages().to_vec();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    agent.resume(backend, tx).await.unwrap();
+    assert_eq!(&agent.messages()[..before.len()], before.as_slice());
+    assert_eq!(agent.messages().len(), before.len() + 1);
+    assert_eq!(agent.messages().last().unwrap().content, "resumed");
+    assert_eq!(first_runs.load(Ordering::SeqCst), executed);
+    assert_eq!(later_runs.load(Ordering::SeqCst), 0);
+    assert_eq!(reviews.load(Ordering::SeqCst), 1);
+    assert!(!agent.needs_reply());
+}
+
+#[tokio::test]
+async fn abort_during_first_tool_skips_the_rest_without_approval() {
+    assert_cancelled_round(false).await;
+}
+
+#[tokio::test]
+async fn abort_during_approval_does_not_execute_even_the_approved_call() {
+    assert_cancelled_round(true).await;
+}

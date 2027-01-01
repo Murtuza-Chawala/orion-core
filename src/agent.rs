@@ -88,8 +88,8 @@ pub enum ApprovalDecision {
 /// Authorizes tool calls before they run.
 ///
 /// When a hook is installed via [`Agent::set_approval_hook`], the agent consults
-/// it once for every parsed tool call - on each tool-loop iteration, for each
-/// call in a multi-call turn - after parsing and immediately before execution.
+/// it once for each parsed tool call that has not been cancelled - on each
+/// tool-loop iteration, after parsing and immediately before execution.
 /// This is the point at which a host can sandbox, gate, or interactively confirm
 /// tool use (e.g. "the model wants to run `delete_file` - allow?").
 ///
@@ -341,8 +341,9 @@ impl Agent {
     /// Request cancellation of an in-flight run.
     ///
     /// The backend stops generating, tools see it through `ToolContext::is_aborted`,
-    /// and a child agent started with `ToolContext::run_child` stops too. A tool round that has started runs its remaining calls before the loop
-    /// stops.
+    /// and a child agent started with `ToolContext::run_child` stops too. Once an
+    /// in-flight tool or approval hook returns, the agent skips calls that have
+    /// not begun execution and records an error result for each before stopping.
     pub fn abort(&self) {
         log::debug!("Agent abort requested");
         self.abort.store(true, Ordering::Relaxed);
@@ -844,8 +845,8 @@ impl Agent {
         Ok(())
     }
 
-    /// Execute every tool call from one assistant turn, appending a tool-result
-    /// message per call and emitting the matching events, then emit `TurnEnd`.
+    /// Process every tool call from one assistant turn, appending a tool-result
+    /// message per call (including calls skipped after abort), then emit `TurnEnd`.
     #[cfg(feature = "tools")]
     async fn run_tool_calls(
         &mut self,
@@ -859,13 +860,26 @@ impl Agent {
             // Consult the approval hook (if installed) before touching the tool.
             // A denial is turned into an error result the model can see and
             // react to; it never aborts the loop.
-            let decision = match &self.approval_hook {
-                Some(hook) => hook.review(call).await,
-                None => ApprovalDecision::Approve,
+            let decision = if self.abort.load(Ordering::Relaxed) {
+                None
+            } else {
+                Some(match &self.approval_hook {
+                    Some(hook) => hook.review(call).await,
+                    None => ApprovalDecision::Approve,
+                })
             };
 
-            let result = match decision {
-                ApprovalDecision::Deny { reason } => {
+            // The hook may have awaited a human decision while cancellation
+            // was requested. Check again before allowing any execution.
+            let result = match decision.filter(|_| !self.abort.load(Ordering::Relaxed)) {
+                None => ToolResult {
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    content: "Tool call was not run because the run was aborted.".into(),
+                    is_error: true,
+                    pending: false,
+                },
+                Some(ApprovalDecision::Deny { reason }) => {
                     log::info!("Agent::prompt: tool '{}' denied: {reason}", call.name);
                     tx.send(AgentEvent::ToolDenied {
                         tool_call_id: call.id.clone(),
@@ -881,7 +895,7 @@ impl Agent {
                         pending: false,
                     }
                 }
-                ApprovalDecision::Approve => {
+                Some(ApprovalDecision::Approve) => {
                     tx.send(AgentEvent::ToolExecStart {
                         tool_call_id: call.id.clone(),
                         tool_name: call.name.clone(),

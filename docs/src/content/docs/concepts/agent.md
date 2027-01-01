@@ -78,7 +78,7 @@ agent.needs_reply();                          // does the conversation end unans
 agent.abort();
 ```
 
-`abort` signals the shared `AtomicBool` the backend checks each token, so a running generation stops promptly. The run records an empty assistant turn, emits `AgentEnd` and returns `Ok(())`, not an [error](../errors/). If tools are running, the round's remaining calls still run and the loop stops after it. Tools see the same flag through `ToolContext::is_aborted`, and a child agent run with `ToolContext::run_child` stops with its parent.
+`abort` signals the shared `AtomicBool` the backend checks each token, so a running generation stops promptly. The run records an empty assistant turn, emits `AgentEnd` and returns `Ok(())`, not an [error](../errors/). If tools are running, the agent lets the in-flight tool or approval hook return, skips any remaining tool calls without requesting further approval, and records an error result for each skipped call. A call approved after cancellation is also skipped. The conversation remains well formed and can be resumed. Tools see the same flag through `ToolContext::is_aborted`, and a child agent run with `ToolContext::run_child` stops with its parent.
 
 ## Tools and templates
 

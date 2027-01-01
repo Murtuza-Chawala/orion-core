@@ -29,7 +29,7 @@ pub enum AgentEvent {
     TurnEnd {
         /// The assistant message produced by the turn.
         message: Message,
-        /// Results of any tools the turn executed.
+        /// Results of the turn's tool calls, including calls denied or skipped after abort.
         tool_results: Vec<ToolResult>,
     },
 

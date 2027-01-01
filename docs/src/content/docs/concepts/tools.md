@@ -10,7 +10,7 @@ description: Define tools the model can call, and let the agent run the loop.
 Each tool has a name, label, description, a JSON Schema for its parameters, and an async `execute` function. `execute` is handed a `ToolContext` for the call:
 
 - `ctx.call_id()` and `ctx.tool_name()`: which call this is.
-- `ctx.is_aborted()` and `ctx.abort_flag()`: the run's stop flag. Stopping a run does not skip the rest of a tool round, so a long tool should check it and return early.
+- `ctx.is_aborted()` and `ctx.abort_flag()`: the run's stop flag. Stopping a run skips the remaining tool calls, but does not forcibly interrupt the current tool. A long tool should check the flag and return early.
 - `ctx.update(partial)`: stream progress as a `ToolExecUpdate` event.
 - `ctx.forward(event)`: pass an event from work the tool runs into the run, wrapped as `Nested` under this call.
 - `ctx.run_child(&mut agent, task, backend)`: run another agent and answer with its reply. See [Long-running work](../long-running/#child-agents).
@@ -98,7 +98,7 @@ impl ApprovalHook for ConfirmDestructive {
 agent.set_approval_hook(Arc::new(ConfirmDestructive));
 ```
 
-The hook is `async` and may block for as long as it needs (including awaiting a human decision), so it's never wrapped in an internal timeout. A `Deny` does **not** abort the run: the tool is skipped, the `reason` is appended as an error tool result (so the model sees the refusal and can adapt), and a [`ToolDenied` event](../events/) fires, distinct from an execution failure. The loop then continues. With no hook installed, the tool loop behaves exactly as before.
+The hook is `async` and may block for as long as it needs (including awaiting a human decision), so it's never wrapped in an internal timeout. A `Deny` does **not** abort the run: the tool is skipped, the `reason` is appended as an error tool result (so the model sees the refusal and can adapt), and a [`ToolDenied` event](../events/) fires, distinct from an execution failure. The loop then continues. Once the run is aborted, further hooks are not consulted and calls approved after cancellation are not executed.
 
 ## Opting out of the `tools` feature
 
